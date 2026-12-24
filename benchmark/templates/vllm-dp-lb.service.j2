@@ -1,0 +1,8 @@
+[Unit]
+Description=Local load balancer for the vLLM data-parallel benchmark
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/nginx -c /etc/vllm/dp-lb.conf -g "daemon off;"
+Restart=no

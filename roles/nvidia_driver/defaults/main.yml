@@ -1,0 +1,19 @@
+---
+# Package name prefixes that make up a pre-installed GPU stack (for example the
+# Lambda Stack image). Everything matching is purged when the driver stack is
+# replaced.
+nvidia_legacy_package_regex: '^(nvidia-|libnvidia-|xserver-xorg-video-nvidia|cuda-|libcudnn|lambda-)'
+
+# apt source files (glob patterns under /etc/apt/sources.list.d) that would
+# reinstall or upgrade the old stack.
+nvidia_legacy_apt_source_patterns:
+  - "lambda*"
+
+# Services that hold the GPU open and must stop before the purge.
+nvidia_stop_services: []
+
+nvidia_cuda_keyring_url: >-
+  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu{{ ansible_distribution_version | replace('.', '') }}/x86_64/cuda-keyring_1.1-1_all.deb
+
+nvidia_replace_marker: /var/lib/gpu-playbook/driver-replaced
+nvidia_reboot_timeout: 900

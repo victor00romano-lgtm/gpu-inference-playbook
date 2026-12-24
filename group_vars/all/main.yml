@@ -1,0 +1,86 @@
+---
+# ---------------------------------------------------------------------------
+# NVIDIA driver / CUDA (pinned)
+# ---------------------------------------------------------------------------
+# On Ubuntu 24.04 the 570-server packages are transitional and install the 580
+# server driver, so 570 can never be pinned there. 580 supports T4 and L4.
+nvidia_driver_branch: "580"
+nvidia_driver_package: "nvidia-driver-{{ nvidia_driver_branch }}-server"
+nvidia_utils_package: "nvidia-utils-{{ nvidia_driver_branch }}-server"
+# Replace the driver stack once even if the installed branch already matches.
+# A marker file keeps later runs idempotent (delete it to force again).
+nvidia_force_replace: false
+# Needed on NVLink/NVSwitch SXM systems (A100/H100 SXM). Not for PCIe cards.
+nvidia_install_fabricmanager: false
+cuda_install_toolkit: true
+cuda_toolkit_package: "cuda-toolkit-12-8"
+
+# ---------------------------------------------------------------------------
+# vLLM
+# ---------------------------------------------------------------------------
+vllm_version: "0.35.0"
+# Apache-2.0, 4B parameters (~8 GB in bf16). Thinking mode is on by default;
+# verify.yml turns it off for its test request.
+# Optional second run: "Qwen/Qwen3-4B-FP8" (fine-grained FP8). Needs an Ada or
+# newer GPU for native FP8 (L4, L40S, H100); not usable on T4. Untested with TP=2.
+# Target hardware: AWS g4dn.12xlarge (4x T4 16 GB, PCIe, no NVLink). T4 has no bf16,
+# so fp16 is forced below. Remove the extra arg on Ampere or newer GPUs.
+vllm_model: "Qwen/Qwen3-4B"
+vllm_served_model_name: "{{ vllm_model }}"
+vllm_tensor_parallel_size: 2
+vllm_gpu_memory_utilization: 0.90
+vllm_max_model_len: 8192
+vllm_port: 8000
+vllm_extra_args: ["--dtype", "half"]
+# Only needed for gated models. Put it in vault.yml, not here.
+vllm_hf_token: ""
+
+# ---------------------------------------------------------------------------
+# Gateway (nginx, TLS, API-key auth)
+# ---------------------------------------------------------------------------
+gateway_port: 443
+gateway_rate_limit: "20r/s"
+gateway_rate_burst: 40
+# gateway_api_keys is defined in group_vars/all/vault.yml
+
+# ---------------------------------------------------------------------------
+# Monitoring
+# ---------------------------------------------------------------------------
+prometheus_retention: "15d"
+grafana_port: 3000
+gpu_exporter_port: 9835
+# grafana_admin_password is defined in group_vars/all/vault.yml
+
+# ---------------------------------------------------------------------------
+# Network policy
+# ---------------------------------------------------------------------------
+firewall_ssh_port: 22
+# CHANGE THIS. Restrict SSH and Grafana to your own address (CIDR list).
+firewall_admin_cidrs:
+  - "0.0.0.0/0"
+firewall_gateway_cidrs:
+  - "0.0.0.0/0"
+# Default-deny egress. Only the local squid proxy may reach the internet.
+firewall_restrict_egress: true
+
+egress_proxy_enabled: true
+egress_proxy_port: 3128
+# Domains (leading dot = include subdomains) the proxy is allowed to reach.
+egress_allowed_domains:
+  - ".archive.ubuntu.com"
+  - ".security.ubuntu.com"
+  - "ports.ubuntu.com"
+  - "developer.download.nvidia.com"
+  - "pypi.org"
+  - "files.pythonhosted.org"
+  - ".huggingface.co"
+  - ".hf.co"
+  - "apt.grafana.com"
+  - "dl.grafana.com"
+# Provider-specific mirrors etc. go here (for example a cloud apt mirror).
+egress_extra_domains: []
+
+proxy_env_effective: >-
+  {{ {'http_proxy': 'http://127.0.0.1:' ~ egress_proxy_port,
+      'https_proxy': 'http://127.0.0.1:' ~ egress_proxy_port,
+      'no_proxy': '127.0.0.1,localhost'} if egress_proxy_enabled else {} }}

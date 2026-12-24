@@ -1,0 +1,47 @@
+---
+- name: Install squid
+  ansible.builtin.apt:
+    name: squid
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: egress_proxy_enabled | bool
+
+- name: Write squid allowlist configuration
+  ansible.builtin.template:
+    src: squid.conf.j2
+    dest: /etc/squid/squid.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: squid -k parse -f %s
+  when: egress_proxy_enabled | bool
+  notify: Restart squid
+
+- name: Start squid
+  ansible.builtin.systemd:
+    name: squid
+    enabled: true
+    state: started
+  when: egress_proxy_enabled | bool
+
+- name: Make apt use the local proxy
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/90egress-proxy
+    content: |
+      Acquire::http::Proxy "http://127.0.0.1:{{ egress_proxy_port }}";
+      Acquire::https::Proxy "http://127.0.0.1:{{ egress_proxy_port }}";
+    owner: root
+    group: root
+    mode: "0644"
+  when: egress_proxy_enabled | bool
+
+- name: Remove apt proxy config when the proxy is disabled
+  ansible.builtin.file:
+    path: /etc/apt/apt.conf.d/90egress-proxy
+    state: absent
+  when: not (egress_proxy_enabled | bool)
+
+# Apply a changed allowlist before later roles download anything.
+- name: Flush handlers so squid is current
+  ansible.builtin.meta: flush_handlers

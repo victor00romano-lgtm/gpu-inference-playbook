@@ -1,0 +1,16 @@
+[Unit]
+Description=NVML GPU metrics exporter
+After=nvidia-persistenced.service
+
+[Service]
+User=vllm
+Group=vllm
+ExecStart=/opt/vllm/venv/bin/python /opt/vllm/gpu_exporter.py --host 127.0.0.1 --port {{ gpu_exporter_port }}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

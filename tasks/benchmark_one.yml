@@ -1,0 +1,75 @@
+---
+- name: "TP={{ bench_tp }}: write unit"
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/roles/vllm/templates/vllm.service.j2"
+    dest: /etc/systemd/system/vllm.service
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    vllm_tensor_parallel_size: "{{ bench_tp }}"
+
+- name: "TP={{ bench_tp }}: restart vLLM"
+  ansible.builtin.systemd:
+    name: vllm
+    daemon_reload: true
+    state: restarted
+
+- name: "TP={{ bench_tp }}: wait for /health"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ vllm_port }}/health"
+    status_code: 200
+  register: bench_health
+  until: bench_health.status == 200
+  retries: 120
+  delay: 15
+  changed_when: false
+
+- name: "TP={{ bench_tp }}: timeline start"
+  ansible.builtin.include_tasks: mark_time.yml
+  vars:
+    mark_label: "TP={{ bench_tp }}"
+    mark_event: START
+
+- name: "TP={{ bench_tp }}: warm-up (not saved)"
+  ansible.builtin.command: >-
+    /opt/vllm/venv/bin/vllm bench serve
+    --model {{ vllm_model }} --served-model-name {{ vllm_served_model_name }}
+    --base-url http://127.0.0.1:{{ vllm_port }}
+    --dataset-name random
+    --random-input-len {{ benchmark_input_len }} --random-output-len {{ benchmark_output_len }}
+    --num-prompts 8 --max-concurrency 4
+  become: true
+  become_user: vllm
+  environment:
+    HF_HOME: /var/lib/vllm/hf-cache
+    HF_HUB_OFFLINE: "1"
+  async: 900
+  poll: 10
+  changed_when: false
+
+- name: "TP={{ bench_tp }}: benchmark each concurrency level"
+  ansible.builtin.command: >-
+    /opt/vllm/venv/bin/vllm bench serve
+    --model {{ vllm_model }} --served-model-name {{ vllm_served_model_name }}
+    --base-url http://127.0.0.1:{{ vllm_port }}
+    --dataset-name random
+    --random-input-len {{ benchmark_input_len }} --random-output-len {{ benchmark_output_len }}
+    --num-prompts {{ item.prompts }} --max-concurrency {{ item.concurrency }}
+    --save-result --result-dir {{ benchmark_remote_dir }}
+    --result-filename tp{{ bench_tp }}-c{{ item.concurrency }}.json
+  become: true
+  become_user: vllm
+  environment:
+    HF_HOME: /var/lib/vllm/hf-cache
+    HF_HUB_OFFLINE: "1"
+  loop: "{{ benchmark_levels }}"
+  async: 1800
+  poll: 10
+  changed_when: true
+
+- name: "TP={{ bench_tp }}: timeline end"
+  ansible.builtin.include_tasks: mark_time.yml
+  vars:
+    mark_label: "TP={{ bench_tp }}"
+    mark_event: END

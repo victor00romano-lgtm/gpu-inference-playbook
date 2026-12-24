@@ -1,0 +1,51 @@
+---
+# Sets nsys_bin: the NEWEST Nsight Systems found (by its own --version, not by path), and
+# installs one from the CUDA repository when none is found or the one found is too old
+# (before 2023 it lacks options this playbook uses).
+- name: Find Nsight Systems (newest version)
+  ansible.builtin.shell: |
+    set -o pipefail
+    for f in $(find /opt/nvidia /usr/local/cuda* -name nsys -type f -perm -u+x 2>/dev/null); do
+      v=$("$f" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1) || true
+      [ -n "$v" ] && echo "$v $f"
+    done | sort -V | tail -1 || true
+  args:
+    executable: /bin/bash
+  register: nsys_find
+  changed_when: false
+
+- name: Install a current Nsight Systems from the CUDA repository when needed
+  when: (nsys_find.stdout | length == 0) or ((nsys_find.stdout.split(' ')[0].split('.')[0] | int) < 2023)
+  block:
+    - name: Install the package
+      ansible.builtin.apt:
+        name: cuda-nsight-systems-12-8
+        state: present
+        update_cache: true
+
+    - name: Find Nsight Systems again
+      ansible.builtin.shell: |
+        set -o pipefail
+        for f in $(find /opt/nvidia /usr/local/cuda* -name nsys -type f -perm -u+x 2>/dev/null); do
+          v=$("$f" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1) || true
+          [ -n "$v" ] && echo "$v $f"
+        done | sort -V | tail -1 || true
+      args:
+        executable: /bin/bash
+      register: nsys_find_after
+      changed_when: false
+
+- name: Remember where nsys is
+  ansible.builtin.set_fact:
+    nsys_line: "{{ nsys_find_after.stdout | default(nsys_find.stdout) }}"
+
+- name: Stop if there is no usable Nsight Systems
+  ansible.builtin.assert:
+    that:
+      - nsys_line | length > 0
+      - (nsys_line.split(' ')[0].split('.')[0] | int) >= 2023
+    fail_msg: "Need Nsight Systems 2023 or newer, found: '{{ nsys_line }}'."
+
+- name: Set nsys_bin
+  ansible.builtin.set_fact:
+    nsys_bin: "{{ nsys_line.split(' ', 1)[1] }}"

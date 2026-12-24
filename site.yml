@@ -1,0 +1,30 @@
+---
+- name: Provision GPU inference host
+  hosts: gpu_hosts
+  become: true
+  pre_tasks:
+    - name: Check required secrets are set
+      ansible.builtin.assert:
+        that:
+          - gateway_api_keys is defined
+          - gateway_api_keys | length > 0
+          - grafana_admin_password is defined
+          - grafana_admin_password | length > 0
+        fail_msg: >-
+          Missing secrets. Run scripts/gen-vault.sh (or copy
+          group_vars/all/vault.yml.example to vault.yml) first.
+      tags: [always]
+    - name: Warn when SSH is open to the whole internet
+      ansible.builtin.debug:
+        msg: "firewall_admin_cidrs is 0.0.0.0/0: SSH and Grafana are reachable from anywhere."
+      when: "'0.0.0.0/0' in firewall_admin_cidrs"
+      tags: [always]
+  roles:
+    - { role: common, tags: [common] }
+    - { role: egress_proxy, tags: [egress_proxy, network] }
+    - { role: nvidia_driver, tags: [nvidia_driver, gpu] }
+    - { role: vllm, tags: [vllm] }
+    - { role: gateway, tags: [gateway] }
+    - { role: monitoring, tags: [monitoring] }
+    # Last on purpose: after this role egress is default-deny.
+    - { role: firewall, tags: [firewall, network] }

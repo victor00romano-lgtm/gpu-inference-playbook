@@ -1,0 +1,110 @@
+---
+# Nsight Systems profile of vLLM at TP=1, 2 and 4 (explains where the time goes: compute
+# vs GPU-to-GPU communication). Profiling slows vLLM down, so these runs never feed the
+# throughput tables; they only show the split of GPU time.
+#   ansible-playbook profile.yml
+#   ansible-playbook profile.yml -e '{"profile_tp_sizes": [1, 4]}'
+# Output: bench-output/<host>/nsys/tp<N>-kern_cuda_gpu_kern_sum.csv and nsys-results.md.
+# The big .nsys-rep files stay on the host in /var/lib/vllm/nsys (open them with the
+# Nsight Systems GUI if wanted). vLLM is put back as configured at the end.
+- name: Profile vLLM with Nsight Systems
+  hosts: gpu_hosts
+  become: true
+  vars:
+    profile_tp_sizes: [1, 2, 4]
+    profile_input_len: 512
+    profile_output_len: 128
+    profile_concurrency: 32
+    profile_prompts: 64
+    # new session name on every run, so a leftover session from an earlier run cannot collide
+    prof_session: "vp{{ ansible_facts['date_time']['epoch'] }}"
+    profile_remote_dir: /var/lib/vllm/nsys
+    profile_local_dir: "{{ playbook_dir }}/bench-output/{{ inventory_hostname }}/nsys"
+  tasks:
+    - name: Count GPUs
+      ansible.builtin.command: nvidia-smi -L
+      register: prof_gpus
+      changed_when: false
+
+    - name: Work out which TP sizes the host can run
+      ansible.builtin.set_fact:
+        prof_tp_run: "{{ profile_tp_sizes | select('le', prof_gpus.stdout_lines | length) | list }}"
+
+    - name: Find or install Nsight Systems
+      ansible.builtin.include_tasks: tasks/find_nsys.yml
+
+    - name: Stop if nsys or a usable TP size is missing
+      ansible.builtin.assert:
+        that:
+          - nsys_bin | length > 0
+          - prof_tp_run | length > 0
+        fail_msg: "nsys not found, or no TP size fits this host."
+
+    - name: Create the result directory
+      ansible.builtin.file:
+        path: "{{ profile_remote_dir }}"
+        state: directory
+        owner: vllm
+        group: vllm
+        mode: "0755"
+
+    - name: Profile every TP size, then put the normal service back
+      block:
+        - name: Profile one TP size
+          ansible.builtin.include_tasks: tasks/profile_one.yml
+          loop: "{{ prof_tp_run }}"
+          loop_control:
+            loop_var: prof_tp
+      always:
+        - name: Restore the configured vLLM unit
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/roles/vllm/templates/vllm.service.j2"
+            dest: /etc/systemd/system/vllm.service
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Restart the normal vLLM service
+          ansible.builtin.systemd:
+            name: vllm
+            daemon_reload: true
+            state: restarted
+
+        - name: Wait for vLLM to be healthy again
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ vllm_port }}/health"
+            status_code: 200
+          register: prof_restore
+          until: prof_restore.status == 200
+          retries: 120
+          delay: 15
+          changed_when: false
+
+    - name: List the CSV files
+      ansible.builtin.find:
+        paths: "{{ profile_remote_dir }}"
+        patterns: "tp*-kern_cuda_gpu_kern_sum.csv"
+      register: prof_files
+
+    - name: Fetch the CSV files
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ profile_local_dir }}/"
+        flat: true
+      loop: "{{ prof_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+
+    - name: Fetch the timeline (start and end of every run)
+      ansible.builtin.fetch:
+        src: /var/lib/vllm/bench/timeline.log
+        dest: "{{ playbook_dir }}/bench-output/{{ inventory_hostname }}/timeline.log"
+        flat: true
+        fail_on_missing: false
+
+    - name: Build the summary
+      ansible.builtin.command: >-
+        python3 {{ playbook_dir }}/scripts/nsys_summary.py {{ profile_local_dir }}
+      delegate_to: localhost
+      become: false
+      changed_when: true

@@ -1,0 +1,9 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Restart vllm
+  ansible.builtin.systemd:
+    name: vllm
+    state: restarted

@@ -1,0 +1,47 @@
+#!/usr/sbin/nft -f
+# Managed by Ansible. Default-deny in, default-deny out (when enabled).
+# IPv4 source allowlists only; IPv6 inbound is limited to ICMPv6 and replies.
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority 0; policy drop;
+
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept
+        ip6 nexthdr icmpv6 accept
+
+        ip saddr { {{ firewall_admin_cidrs | join(', ') }} } tcp dport {{ firewall_ssh_port }} accept
+        ip saddr { {{ firewall_gateway_cidrs | join(', ') }} } tcp dport {{ gateway_port }} accept
+        ip saddr { {{ firewall_admin_cidrs | join(', ') }} } tcp dport {{ grafana_port }} accept
+    }
+
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+    }
+
+    chain output {
+{% if firewall_restrict_egress | bool %}
+        type filter hook output priority 0; policy drop;
+
+        oifname "lo" accept
+        ct state established,related accept
+
+        # Name resolution, time sync, DHCP.
+        udp dport { 53, 123 } accept
+        tcp dport 53 accept
+        udp sport 68 udp dport 67 accept
+        ip protocol icmp accept
+        ip6 nexthdr icmpv6 accept
+
+        # Only the squid proxy user may open web connections; squid itself
+        # enforces the domain allowlist.
+        meta skuid "proxy" tcp dport { 80, 443 } accept
+{% else %}
+        type filter hook output priority 0; policy accept;
+{% endif %}
+    }
+}

@@ -1,0 +1,187 @@
+---
+# Read-only checks after site.yml. Saves GPU topology to verify-output/<host>/.
+- name: Verify GPU inference host
+  hosts: gpu_hosts
+  become: true
+  tasks:
+    - name: List GPUs
+      ansible.builtin.command: nvidia-smi -L
+      register: verify_gpus
+      changed_when: false
+
+    - name: Assert enough GPUs for the configured tensor parallelism
+      ansible.builtin.assert:
+        that:
+          - verify_gpus.stdout_lines | length >= vllm_tensor_parallel_size
+        fail_msg: "Found {{ verify_gpus.stdout_lines | length }} GPUs, need {{ vllm_tensor_parallel_size }}."
+
+    - name: Read GPU topology
+      ansible.builtin.command: nvidia-smi topo -m
+      register: verify_topo
+      changed_when: false
+
+    - name: Create local output directory
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/verify-output/{{ inventory_hostname }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Save topology locally
+      ansible.builtin.copy:
+        content: "{{ verify_topo.stdout }}\n"
+        dest: "{{ playbook_dir }}/verify-output/{{ inventory_hostname }}/topology.txt"
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+
+    - name: Show topology
+      ansible.builtin.debug:
+        var: verify_topo.stdout_lines
+
+    - name: Copy NCCL test
+      ansible.builtin.copy:
+        src: verify/nccl_check.py
+        dest: /tmp/nccl_check.py
+        mode: "0644"
+      when: vllm_tensor_parallel_size | int > 1
+
+    - name: Run NCCL all-reduce across the tensor-parallel GPUs
+      ansible.builtin.command: >-
+        /opt/vllm/venv/bin/torchrun --standalone
+        --nproc_per_node={{ vllm_tensor_parallel_size }} /tmp/nccl_check.py
+      register: verify_nccl
+      changed_when: false
+      when: vllm_tensor_parallel_size | int > 1
+
+    - name: Show NCCL result
+      ansible.builtin.debug:
+        var: verify_nccl.stdout
+      when: vllm_tensor_parallel_size | int > 1
+
+    - name: Gather service states
+      ansible.builtin.service_facts:
+
+    - name: Assert services are running
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services[item + '.service'].state == 'running'
+        fail_msg: "{{ item }} is not running"
+      loop:
+        - vllm
+        - nginx
+        - prometheus
+        - grafana-server
+        - gpu-exporter
+
+    # nftables.service is a oneshot unit: it exits after loading the rules, so
+    # service_facts reports it as stopped. Check the loaded ruleset instead.
+    - name: Read the loaded nftables ruleset
+      ansible.builtin.command: nft list ruleset
+      register: verify_nft
+      changed_when: false
+
+    - name: Assert the default-deny firewall is loaded
+      ansible.builtin.assert:
+        that:
+          - "'table inet filter' in verify_nft.stdout"
+          - "'policy drop' in verify_nft.stdout"
+        fail_msg: "nftables ruleset is not loaded or has no default-deny policy."
+
+    - name: Reject requests without an API key
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ gateway_port }}/v1/models"
+        validate_certs: false
+        status_code: 401
+      changed_when: false
+
+    - name: List models through the gateway
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ gateway_port }}/v1/models"
+        validate_certs: false
+        headers:
+          Authorization: "Bearer {{ gateway_api_keys[0] }}"
+        return_content: true
+      register: verify_models
+      changed_when: false
+      no_log: true
+
+    - name: Send a test completion through the gateway
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ gateway_port }}/v1/chat/completions"
+        method: POST
+        validate_certs: false
+        headers:
+          Authorization: "Bearer {{ gateway_api_keys[0] }}"
+        body_format: json
+        body:
+          model: "{{ vllm_served_model_name }}"
+          messages:
+            - { role: user, content: "Reply with the single word: ready" }
+          max_tokens: 32
+          # Qwen3 starts in thinking mode; ask for a short direct answer.
+          chat_template_kwargs:
+            enable_thinking: false
+        timeout: 120
+        return_content: true
+      register: verify_completion
+      changed_when: false
+      no_log: true
+
+    - name: Assert the completion returned text
+      ansible.builtin.assert:
+        that:
+          - verify_completion.json.choices | length == 1
+          - verify_completion.json.choices[0].message.content | length > 0
+
+    - name: Show the model reply
+      ansible.builtin.debug:
+        msg: "{{ verify_completion.json.choices[0].message.content }}"
+
+    - name: Check Prometheus targets
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/api/v1/targets
+        return_content: true
+      register: verify_targets
+      until: >-
+        verify_targets.json.data.activeTargets
+        | selectattr('health', 'ne', 'up') | list | length == 0
+      retries: 10
+      delay: 10
+      changed_when: false
+
+    - name: Check GPU metrics are exported
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ gpu_exporter_port }}/metrics"
+        return_content: true
+      register: verify_gpu_metrics
+      changed_when: false
+      failed_when: "'gpu_utilization_percent' not in verify_gpu_metrics.content"
+
+    - name: Check network policy
+      when: firewall_restrict_egress | bool
+      block:
+        - name: Direct egress must fail
+          tags: [skip_ansible_lint]
+          ansible.builtin.command: curl -sS --max-time 8 --noproxy '*' -o /dev/null https://example.com
+          register: verify_direct
+          changed_when: false
+          failed_when: verify_direct.rc == 0
+
+        - name: Proxy reaches an allowlisted domain
+          tags: [skip_ansible_lint]
+          ansible.builtin.command: >-
+            curl -sS --max-time 15 -x http://127.0.0.1:{{ egress_proxy_port }}
+            -o /dev/null https://pypi.org
+          changed_when: false
+
+        - name: Proxy blocks a domain that is not allowlisted
+          tags: [skip_ansible_lint]
+          ansible.builtin.command: >-
+            curl -sS --max-time 15 -x http://127.0.0.1:{{ egress_proxy_port }}
+            -o /dev/null https://example.com
+          register: verify_blocked
+          changed_when: false
+          failed_when: verify_blocked.rc == 0

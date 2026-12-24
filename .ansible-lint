@@ -1,0 +1,6 @@
+---
+profile: basic
+skip_list:
+  - var-naming[no-role-prefix]   # registered vars are short on purpose
+exclude_paths:
+  - verify-output/

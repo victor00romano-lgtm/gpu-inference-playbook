@@ -1,0 +1,14 @@
+group_vars/all/vault.yml
+verify-output/
+*.retry
+.ansible/
+bench-output/
+logs/
+.run_all.state
+
+evidence/
+__pycache__/
+*.pyc
+*.pem
+*.nsys-rep
+*.sqlite

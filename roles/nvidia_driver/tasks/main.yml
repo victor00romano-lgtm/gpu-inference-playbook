@@ -1,0 +1,168 @@
+---
+# Flow: detect -> (purge old stack) -> install pinned driver -> CUDA toolkit
+#       -> reboot if replaced -> assert. Safe to run repeatedly.
+
+- name: Read installed NVIDIA driver version
+  ansible.builtin.command: nvidia-smi --query-gpu=driver_version --format=csv,noheader
+  register: nvidia_installed
+  changed_when: false
+  failed_when: false
+
+- name: Look for the replace marker
+  ansible.builtin.stat:
+    path: "{{ nvidia_replace_marker }}"
+  register: nvidia_marker
+
+- name: Decide whether the existing driver stack must be replaced
+  ansible.builtin.set_fact:
+    nvidia_branch_installed: "{{ (nvidia_installed.stdout | default('') | trim).split('\n')[0].split('.')[0] }}"
+    nvidia_replace_needed: >-
+      {{ ((nvidia_installed.stdout | default('') | trim).split('\n')[0].split('.')[0] != nvidia_driver_branch)
+         or (nvidia_force_replace | bool and not nvidia_marker.stat.exists) }}
+
+- name: Report decision
+  ansible.builtin.debug:
+    msg: >-
+      installed branch='{{ nvidia_branch_installed }}', pinned='{{ nvidia_driver_branch }}',
+      force={{ nvidia_force_replace }}, replace={{ nvidia_replace_needed }}
+
+- name: Remove the existing driver stack
+  when: nvidia_replace_needed | bool
+  block:
+    - name: Collect installed packages
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Work out which packages belong to the old stack
+      ansible.builtin.set_fact:
+        nvidia_legacy_packages: "{{ ansible_facts.packages.keys() | select('match', nvidia_legacy_package_regex) | list }}"
+
+    - name: Stop services that hold the GPU
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop: "{{ nvidia_stop_services }}"
+      failed_when: false
+
+    - name: Release holds on old packages
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: install
+      loop: "{{ nvidia_legacy_packages }}"
+
+    - name: Purge old packages
+      ansible.builtin.apt:
+        name: "{{ nvidia_legacy_packages }}"
+        state: absent
+        purge: true
+        autoremove: true
+      when: nvidia_legacy_packages | length > 0
+
+    - name: Find apt sources that would bring the old stack back
+      ansible.builtin.find:
+        paths: /etc/apt/sources.list.d
+        patterns: "{{ nvidia_legacy_apt_source_patterns }}"
+      register: nvidia_legacy_sources
+
+    - name: Remove those apt sources
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ nvidia_legacy_sources.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+- name: Install pinned NVIDIA driver
+  ansible.builtin.apt:
+    name:
+      - "{{ nvidia_driver_package }}"
+      - "{{ nvidia_utils_package }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Hold driver packages at the pinned branch
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop:
+    - "{{ nvidia_driver_package }}"
+    - "{{ nvidia_utils_package }}"
+
+- name: Install and enable fabric manager (NVLink/NVSwitch systems)
+  when: nvidia_install_fabricmanager | bool
+  block:
+    - name: Install fabric manager for the pinned branch
+      ansible.builtin.apt:
+        name: "nvidia-fabricmanager-{{ nvidia_driver_branch }}"
+        state: present
+    - name: Enable fabric manager
+      ansible.builtin.systemd:
+        name: nvidia-fabricmanager
+        enabled: true
+
+- name: Keep the CUDA repository from supplying driver packages
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/cuda-no-driver
+    content: |
+      Package: nvidia-* libnvidia-* xserver-xorg-video-nvidia-*
+      Pin: origin developer.download.nvidia.com
+      Pin-Priority: -1
+    owner: root
+    group: root
+    mode: "0644"
+  when: cuda_install_toolkit | bool
+
+- name: Install CUDA keyring
+  ansible.builtin.apt:
+    deb: "{{ nvidia_cuda_keyring_url }}"
+  environment: "{{ proxy_env_effective }}"
+  when: cuda_install_toolkit | bool
+
+- name: Install CUDA toolkit
+  ansible.builtin.apt:
+    name: "{{ cuda_toolkit_package }}"
+    state: present
+    update_cache: true
+  when: cuda_install_toolkit | bool
+
+- name: Reboot to load the new driver
+  when: nvidia_replace_needed | bool
+  block:
+    - name: Reboot the host
+      ansible.builtin.reboot:
+        reboot_timeout: "{{ nvidia_reboot_timeout }}"
+  rescue:
+    - name: Ask for a manual reboot
+      ansible.builtin.fail:
+        msg: >-
+          Driver installed, but the host cannot be rebooted from this connection
+          (for example when running with -c local). Run 'sudo reboot', reconnect,
+          then run the playbook again. It continues from here.
+
+- name: Enable persistence daemon
+  ansible.builtin.systemd:
+    name: nvidia-persistenced
+    enabled: true
+    state: started
+
+- name: Record that the stack was replaced
+  ansible.builtin.copy:
+    dest: "{{ nvidia_replace_marker }}"
+    content: "branch={{ nvidia_driver_branch }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+    force: false
+  when: nvidia_replace_needed | bool
+
+- name: Read driver version after provisioning
+  ansible.builtin.command: nvidia-smi --query-gpu=driver_version --format=csv,noheader
+  register: nvidia_after
+  changed_when: false
+
+- name: Assert the pinned driver branch is active
+  ansible.builtin.assert:
+    that:
+      - (nvidia_after.stdout | trim).split('\n')[0].split('.')[0] == nvidia_driver_branch
+    fail_msg: "Driver branch is {{ nvidia_after.stdout }}, expected {{ nvidia_driver_branch }}.x"

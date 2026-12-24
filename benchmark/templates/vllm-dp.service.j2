@@ -1,0 +1,22 @@
+[Unit]
+Description=vLLM data-parallel replica on GPU {{ dp_gpu }} (benchmark only)
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vllm
+Group=vllm
+EnvironmentFile=/etc/vllm/vllm.env
+Environment=CUDA_VISIBLE_DEVICES={{ dp_gpu }}
+WorkingDirectory=/var/lib/vllm
+ExecStart={% if dp_nsys_bin | default('') | length > 0 %}{{ dp_nsys_bin }} launch --session-new={{ prof_session }}d{{ bench_dp }}g{{ dp_gpu }} --trace=cuda,nvtx --cuda-graph-trace=node {% endif %}/opt/vllm/venv/bin/vllm serve {{ vllm_model }} --host 127.0.0.1 --port {{ dp_port }} --served-model-name {{ vllm_served_model_name }} --tensor-parallel-size 1 --gpu-memory-utilization {{ vllm_gpu_memory_utilization }} --max-model-len {{ vllm_max_model_len }}{% for arg in vllm_extra_args %} {{ arg }}{% endfor %}
+
+Restart=no
+TimeoutStartSec=1800
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=false

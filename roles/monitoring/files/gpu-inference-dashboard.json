@@ -1,0 +1,50 @@
+{
+  "uid": "gpu-inference",
+  "title": "GPU inference host",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1, "type": "timeseries", "title": "GPU utilization (%)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prom" },
+      "targets": [ { "expr": "gpu_utilization_percent", "legendFormat": "gpu {{gpu}}", "refId": "A" } ]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "GPU memory used (bytes)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prom" },
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "targets": [ { "expr": "gpu_memory_used_bytes", "legendFormat": "gpu {{gpu}}", "refId": "A" } ]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "GPU temperature (C)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prom" },
+      "targets": [ { "expr": "gpu_temperature_celsius", "legendFormat": "gpu {{gpu}}", "refId": "A" } ]
+    },
+    {
+      "id": 4, "type": "timeseries", "title": "GPU power (W)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prom" },
+      "targets": [ { "expr": "gpu_power_watts", "legendFormat": "gpu {{gpu}}", "refId": "A" } ]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "vLLM requests running / waiting",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prom" },
+      "targets": [
+        { "expr": "vllm:num_requests_running", "legendFormat": "running", "refId": "A" },
+        { "expr": "vllm:num_requests_waiting", "legendFormat": "waiting", "refId": "B" }
+      ]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "vLLM generation tokens/s",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prom" },
+      "targets": [ { "expr": "rate(vllm:generation_tokens_total[1m])", "legendFormat": "tokens/s", "refId": "A" } ]
+    }
+  ]
+}

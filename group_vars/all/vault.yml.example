@@ -1,0 +1,7 @@
+---
+# Copy to vault.yml (scripts/gen-vault.sh does this with random values) and
+# encrypt it:  ansible-vault encrypt group_vars/all/vault.yml
+gateway_api_keys:
+  - "sk-change-me-1"
+grafana_admin_password: "change-me"
+vllm_hf_token: ""

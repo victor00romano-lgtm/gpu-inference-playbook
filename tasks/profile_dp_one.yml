@@ -1,0 +1,206 @@
+---
+# One DP size under Nsight Systems: prof_dp single-GPU replicas, each wrapped by its own
+# "nsys launch" session (vllmprof<GPU>), behind the local nginx on vllm_port.
+- name: "DP={{ prof_dp }}: stop the load balancer left from a previous size"
+  ansible.builtin.systemd:
+    name: vllm-dp-lb
+    state: stopped
+  failed_when: false
+
+- name: "DP={{ prof_dp }}: stop the replicas left from a previous size"
+  ansible.builtin.systemd:
+    name: "vllm-dp-{{ item }}"
+    state: stopped
+  loop: "{{ range(bench_gpu_total | int) | list }}"
+  failed_when: false
+
+- name: "DP={{ prof_dp }}: stop the normal vLLM service"
+  ansible.builtin.systemd:
+    name: vllm
+    state: stopped
+
+- name: "DP={{ prof_dp }}: clear nsys processes left by an earlier run"
+  ansible.builtin.command: pkill -u vllm -f nsys
+  register: prof_dp_pkill
+  failed_when: prof_dp_pkill.rc > 1
+  changed_when: prof_dp_pkill.rc == 0
+
+- name: "DP={{ prof_dp }}: write replica units (under nsys)"
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/benchmark/templates/vllm-dp.service.j2"
+    dest: "/etc/systemd/system/vllm-dp-{{ item }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    bench_dp: "{{ prof_dp }}"
+    dp_gpu: "{{ item }}"
+    dp_port: "{{ benchmark_dp_base_port + item }}"
+    dp_nsys_bin: "{{ nsys_bin }}"
+  loop: "{{ range(prof_dp | int) | list }}"
+
+- name: "DP={{ prof_dp }}: write load balancer config"
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/benchmark/templates/dp-lb.conf.j2"
+    dest: /etc/vllm/dp-lb.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/nginx -t -c %s
+  vars:
+    bench_dp: "{{ prof_dp }}"
+
+- name: "DP={{ prof_dp }}: write load balancer unit"
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/benchmark/templates/vllm-dp-lb.service.j2"
+    dest: /etc/systemd/system/vllm-dp-lb.service
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "DP={{ prof_dp }}: reload systemd"
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: "DP={{ prof_dp }}: start replica 0"
+  ansible.builtin.systemd:
+    name: vllm-dp-0
+    state: started
+
+- name: "DP={{ prof_dp }}: give replica 0 25 s, then make sure it did not die at start"
+  ansible.builtin.wait_for:
+    timeout: 25
+
+- name: "DP={{ prof_dp }}: check replica 0 is alive"
+  ansible.builtin.systemd:
+    name: vllm-dp-0
+  register: prof_dp_alive
+  changed_when: false
+  failed_when: prof_dp_alive.status.ActiveState != 'active'
+
+- name: "DP={{ prof_dp }}: wait for replica 0"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ benchmark_dp_base_port }}/health"
+    status_code: 200
+  register: prof_dp_first
+  until: prof_dp_first.status == 200
+  retries: 120
+  delay: 15
+  changed_when: false
+
+- name: "DP={{ prof_dp }}: start the other replicas"
+  ansible.builtin.systemd:
+    name: "vllm-dp-{{ item }}"
+    state: started
+  loop: "{{ range(1, prof_dp | int) | list }}"
+
+- name: "DP={{ prof_dp }}: wait for the other replicas"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ benchmark_dp_base_port + item }}/health"
+    status_code: 200
+  register: prof_dp_rest
+  until: prof_dp_rest.status == 200
+  retries: 120
+  delay: 15
+  changed_when: false
+  loop: "{{ range(1, prof_dp | int) | list }}"
+
+- name: "DP={{ prof_dp }}: start the load balancer"
+  ansible.builtin.systemd:
+    name: vllm-dp-lb
+    state: started
+
+- name: "DP={{ prof_dp }}: wait for /health through the load balancer"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ vllm_port }}/health"
+    status_code: 200
+  register: prof_dp_lb
+  until: prof_dp_lb.status == 200
+  retries: 20
+  delay: 3
+  changed_when: false
+
+- name: "DP={{ prof_dp }}: warm-up (outside the capture)"
+  ansible.builtin.command: >-
+    /opt/vllm/venv/bin/vllm bench serve
+    --model {{ vllm_model }} --served-model-name {{ vllm_served_model_name }}
+    --base-url http://127.0.0.1:{{ vllm_port }}
+    --dataset-name random
+    --random-input-len {{ profile_input_len }} --random-output-len {{ profile_output_len }}
+    --num-prompts {{ 16 * (prof_dp | int) }} --max-concurrency {{ 4 * (prof_dp | int) }}
+  become: true
+  become_user: vllm
+  environment:
+    HF_HOME: /var/lib/vllm/hf-cache
+    HF_HUB_OFFLINE: "1"
+  async: 900
+  poll: 10
+  changed_when: false
+
+- name: "NSYS DP={{ prof_dp }}: timeline start"
+  ansible.builtin.include_tasks: mark_time.yml
+  vars:
+    mark_label: "NSYS DP={{ prof_dp }}"
+    mark_event: START
+
+- name: "DP={{ prof_dp }}: start the capture on every replica"
+  ansible.builtin.command: >-
+    {{ nsys_bin }} start --session={{ prof_session }}d{{ prof_dp }}g{{ item }}
+    --output={{ profile_remote_dir }}/dp{{ prof_dp }}-g{{ item }} --force-overwrite=true --sample=none --cpuctxsw=none
+  become: true
+  become_user: vllm
+  loop: "{{ range(prof_dp | int) | list }}"
+  changed_when: true
+
+- name: "DP={{ prof_dp }}: load during the capture"
+  ansible.builtin.command: >-
+    /opt/vllm/venv/bin/vllm bench serve
+    --model {{ vllm_model }} --served-model-name {{ vllm_served_model_name }}
+    --base-url http://127.0.0.1:{{ vllm_port }}
+    --dataset-name random
+    --random-input-len {{ profile_input_len }} --random-output-len {{ profile_output_len }}
+    --num-prompts {{ profile_prompts }} --max-concurrency {{ profile_concurrency }}
+  become: true
+  become_user: vllm
+  environment:
+    HF_HOME: /var/lib/vllm/hf-cache
+    HF_HUB_OFFLINE: "1"
+  async: 1800
+  poll: 10
+  changed_when: false
+
+- name: "DP={{ prof_dp }}: stop the capture on every replica (writes the .nsys-rep)"
+  ansible.builtin.command: "{{ nsys_bin }} stop --session={{ prof_session }}d{{ prof_dp }}g{{ item }}"
+  become: true
+  become_user: vllm
+  loop: "{{ range(prof_dp | int) | list }}"
+  changed_when: true
+
+- name: "NSYS DP={{ prof_dp }}: timeline end"
+  ansible.builtin.include_tasks: mark_time.yml
+  vars:
+    mark_label: "NSYS DP={{ prof_dp }}"
+    mark_event: END
+
+- name: "DP={{ prof_dp }}: stop the load balancer so the reports are closed"
+  ansible.builtin.systemd:
+    name: vllm-dp-lb
+    state: stopped
+
+- name: "DP={{ prof_dp }}: stop the replicas"
+  ansible.builtin.systemd:
+    name: "vllm-dp-{{ item }}"
+    state: stopped
+  loop: "{{ range(prof_dp | int) | list }}"
+
+- name: "DP={{ prof_dp }}: export each replica's GPU kernel summary as CSV"
+  ansible.builtin.command: >-
+    {{ nsys_bin }} stats --report cuda_gpu_kern_sum --format csv
+    --force-export=true --output {{ profile_remote_dir }}/dp{{ prof_dp }}-g{{ item }}-kern
+    {{ profile_remote_dir }}/dp{{ prof_dp }}-g{{ item }}.nsys-rep
+  become: true
+  become_user: vllm
+  loop: "{{ range(prof_dp | int) | list }}"
+  changed_when: true
+  async: 900
+  poll: 10

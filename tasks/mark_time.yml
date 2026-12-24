@@ -1,0 +1,10 @@
+---
+# Appends one line to the timeline file: local time (Brasilia, what Grafana shows in the
+# browser), UTC, which run and START or END. Used to find each run in Grafana later.
+- name: "Timeline: {{ mark_label }} {{ mark_event }}"
+  ansible.builtin.shell: |
+    mkdir -p /var/lib/vllm/bench
+    brt=$(TZ=America/Sao_Paulo date '+%F %H:%M:%S')
+    utc=$(date -u '+%H:%M:%S')
+    echo "$brt BRT ($utc UTC) | {{ mark_label }} | {{ mark_event }}" >> /var/lib/vllm/bench/timeline.log
+  changed_when: false

@@ -1,0 +1,102 @@
+---
+# Tensor-parallel benchmark: restarts vLLM at each TP size, runs `vllm bench serve`
+# at several concurrency levels, fetches the JSON results and builds a Markdown table.
+# Run after site.yml. Leaves vLLM at the configured vllm_tensor_parallel_size.
+#   ansible-playbook benchmark.yml
+#   ansible-playbook benchmark.yml -e '{"benchmark_tp_sizes": [1, 2]}'
+- name: Benchmark vLLM across tensor-parallel sizes
+  hosts: gpu_hosts
+  become: true
+  vars:
+    benchmark_tp_sizes: [1, 2, 4]
+    benchmark_input_len: 512
+    benchmark_output_len: 128
+    benchmark_levels:
+      - { concurrency: 1, prompts: 24 }
+      - { concurrency: 8, prompts: 64 }
+      - { concurrency: 32, prompts: 192 }
+    benchmark_remote_dir: /var/lib/vllm/bench
+    benchmark_local_dir: "{{ playbook_dir }}/bench-output/{{ inventory_hostname }}"
+  tasks:
+    - name: Count GPUs
+      ansible.builtin.command: nvidia-smi -L
+      register: bench_gpus
+      changed_when: false
+
+    - name: Keep only TP sizes the host can run
+      ansible.builtin.set_fact:
+        bench_tp_run: "{{ benchmark_tp_sizes | select('le', bench_gpus.stdout_lines | length) | list }}"
+
+    - name: Stop if nothing can run
+      ansible.builtin.assert:
+        that: bench_tp_run | length > 0
+        fail_msg: "Host has {{ bench_gpus.stdout_lines | length }} GPUs; none of {{ benchmark_tp_sizes }} fit."
+
+    - name: Create result directory
+      ansible.builtin.file:
+        path: "{{ benchmark_remote_dir }}"
+        state: directory
+        owner: vllm
+        group: vllm
+        mode: "0755"
+
+    - name: Run every TP size, then restore the configured one
+      block:
+        - name: Benchmark one TP size
+          ansible.builtin.include_tasks: tasks/benchmark_one.yml
+          loop: "{{ bench_tp_run }}"
+          loop_control:
+            loop_var: bench_tp
+      always:
+        - name: Restore configured unit
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/roles/vllm/templates/vllm.service.j2"
+            dest: /etc/systemd/system/vllm.service
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Restart vLLM with the configured TP size
+          ansible.builtin.systemd:
+            name: vllm
+            daemon_reload: true
+            state: restarted
+
+        - name: Wait for vLLM to be healthy again
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ vllm_port }}/health"
+            status_code: 200
+          register: bench_restore
+          until: bench_restore.status == 200
+          retries: 120
+          delay: 15
+          changed_when: false
+
+    - name: List result files
+      ansible.builtin.find:
+        paths: "{{ benchmark_remote_dir }}"
+        patterns: "tp*-c*.json"
+      register: bench_files
+
+    - name: Fetch result files
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ benchmark_local_dir }}/"
+        flat: true
+      loop: "{{ bench_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+
+    - name: Fetch the timeline (start and end of every run)
+      ansible.builtin.fetch:
+        src: /var/lib/vllm/bench/timeline.log
+        dest: "{{ playbook_dir }}/bench-output/{{ inventory_hostname }}/timeline.log"
+        flat: true
+        fail_on_missing: false
+
+    - name: Build the Markdown table
+      ansible.builtin.command: >-
+        python3 {{ playbook_dir }}/scripts/bench_table.py {{ benchmark_local_dir }}
+      delegate_to: localhost
+      become: false
+      changed_when: true

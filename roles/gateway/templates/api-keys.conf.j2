@@ -1,0 +1,9 @@
+# Managed by Ansible. One entry per accepted API key.
+# "Bearer <key>" strings are long; the default bucket size (64) is too small.
+map_hash_bucket_size 256;
+map $http_authorization $api_key_ok {
+    default 0;
+{% for key in gateway_api_keys %}
+    "Bearer {{ key }}" 1;
+{% endfor %}
+}

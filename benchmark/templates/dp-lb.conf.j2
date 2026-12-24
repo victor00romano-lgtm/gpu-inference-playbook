@@ -1,0 +1,33 @@
+# Local round-robin-by-load balancer for the data-parallel benchmark only.
+# One upstream per single-GPU vLLM replica. Listens where the normal vLLM service
+# listens, so the benchmark client does not change.
+pid /run/vllm-dp-lb.pid;
+error_log stderr warn;
+
+events {
+    worker_connections 4096;
+}
+
+http {
+    access_log off;
+
+    upstream vllm_replicas {
+        least_conn;
+{% for i in range(bench_dp | int) %}
+        server 127.0.0.1:{{ benchmark_dp_base_port + i }} max_fails=0;
+{% endfor %}
+        keepalive 64;
+    }
+
+    server {
+        listen 127.0.0.1:{{ vllm_port }};
+        location / {
+            proxy_pass http://vllm_replicas;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_buffering off;
+            proxy_read_timeout 900s;
+            proxy_send_timeout 900s;
+        }
+    }
+}

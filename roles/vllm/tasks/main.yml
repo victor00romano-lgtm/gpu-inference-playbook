@@ -1,0 +1,78 @@
+---
+- name: Create vllm system group
+  ansible.builtin.group:
+    name: vllm
+    system: true
+
+- name: Create vllm system user
+  ansible.builtin.user:
+    name: vllm
+    group: vllm
+    system: true
+    home: /var/lib/vllm
+    create_home: true
+    shell: /usr/sbin/nologin
+
+- name: Create directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /opt/vllm, owner: root, group: root, mode: "0755" }
+    - { path: /etc/vllm, owner: root, group: vllm, mode: "0750" }
+    - { path: /var/lib/vllm/hf-cache, owner: vllm, group: vllm, mode: "0755" }
+
+- name: Install vLLM and NVML bindings into a dedicated virtualenv
+  ansible.builtin.pip:
+    name:
+      - "vllm=={{ vllm_version }}"
+      - nvidia-ml-py
+    virtualenv: /opt/vllm/venv
+    virtualenv_command: python3 -m venv
+  environment: "{{ proxy_env_effective }}"
+  async: 3600
+  poll: 15
+  notify: Restart vllm
+
+- name: Write vLLM environment file
+  ansible.builtin.template:
+    src: vllm.env.j2
+    dest: /etc/vllm/vllm.env
+    owner: root
+    group: vllm
+    mode: "0640"
+  no_log: true
+  notify: Restart vllm
+
+- name: Install vLLM systemd unit
+  ansible.builtin.template:
+    src: vllm.service.j2
+    dest: /etc/systemd/system/vllm.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart vllm
+
+- name: Apply unit changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start vLLM
+  ansible.builtin.systemd:
+    name: vllm
+    enabled: true
+    state: started
+
+- name: Wait for vLLM to finish loading the model
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ vllm_port }}/health"
+    status_code: 200
+  register: vllm_health
+  until: vllm_health.status == 200
+  retries: 120
+  delay: 15
+  changed_when: false

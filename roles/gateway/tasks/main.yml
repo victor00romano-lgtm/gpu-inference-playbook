@@ -1,0 +1,70 @@
+---
+- name: Install nginx and openssl
+  ansible.builtin.apt:
+    name:
+      - nginx
+      - openssl
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Remove the default nginx site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+- name: Create TLS directory
+  ansible.builtin.file:
+    path: /etc/nginx/tls
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+# Self-signed on purpose: this is a reference playbook. Swap in a real
+# certificate (ACME or your CA) before exposing the gateway publicly.
+- name: Generate self-signed certificate
+  ansible.builtin.command: >-
+    openssl req -x509 -nodes -newkey rsa:2048 -days 825
+    -subj "/CN={{ inventory_hostname }}"
+    -keyout /etc/nginx/tls/gateway.key -out /etc/nginx/tls/gateway.crt
+  args:
+    creates: /etc/nginx/tls/gateway.crt
+  notify: Reload nginx
+
+- name: Restrict TLS key permissions
+  ansible.builtin.file:
+    path: /etc/nginx/tls/gateway.key
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Write API key map
+  ansible.builtin.template:
+    src: api-keys.conf.j2
+    dest: /etc/nginx/conf.d/00-api-keys.conf
+    owner: root
+    group: www-data
+    mode: "0640"
+  no_log: true
+  notify: Reload nginx
+
+- name: Write gateway site configuration
+  ansible.builtin.template:
+    src: vllm-gateway.conf.j2
+    dest: /etc/nginx/conf.d/10-vllm-gateway.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Validate nginx configuration
+  ansible.builtin.command: nginx -t
+  changed_when: false
+
+- name: Enable and start nginx
+  ansible.builtin.systemd:
+    name: nginx
+    enabled: true
+    state: started

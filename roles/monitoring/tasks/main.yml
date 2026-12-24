@@ -1,0 +1,174 @@
+---
+# --- GPU exporter (runs in the vLLM virtualenv, so the vllm role comes first) ---
+- name: Install GPU exporter script
+  ansible.builtin.copy:
+    src: gpu_exporter.py
+    dest: /opt/vllm/gpu_exporter.py
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart gpu-exporter
+
+- name: Install GPU exporter systemd unit
+  ansible.builtin.template:
+    src: gpu-exporter.service.j2
+    dest: /etc/systemd/system/gpu-exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart gpu-exporter
+
+# --- Prometheus + node exporter (Ubuntu packages) ---
+- name: Install Prometheus and node exporter
+  ansible.builtin.apt:
+    name:
+      - prometheus
+      - prometheus-node-exporter
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Bind Prometheus to loopback and set retention
+  ansible.builtin.copy:
+    dest: /etc/default/prometheus
+    content: |
+      ARGS="--web.listen-address=127.0.0.1:9090 --storage.tsdb.retention.time={{ prometheus_retention }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart prometheus
+
+- name: Bind node exporter to loopback
+  ansible.builtin.copy:
+    dest: /etc/default/prometheus-node-exporter
+    content: |
+      ARGS="--web.listen-address=127.0.0.1:9100"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart node exporter
+
+- name: Write Prometheus scrape configuration
+  ansible.builtin.template:
+    src: prometheus.yml.j2
+    dest: /etc/prometheus/prometheus.yml
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart prometheus
+
+# --- Grafana (official apt repository) ---
+- name: Create apt keyrings directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Fetch Grafana apt signing key
+  ansible.builtin.get_url:
+    url: https://apt.grafana.com/gpg.key
+    dest: /etc/apt/keyrings/grafana.asc
+    owner: root
+    group: root
+    mode: "0644"
+  environment: "{{ proxy_env_effective }}"
+
+- name: Add Grafana apt repository
+  ansible.builtin.deb822_repository:
+    name: grafana
+    types: [deb]
+    uris: https://apt.grafana.com
+    suites: [stable]
+    components: [main]
+    signed_by: /etc/apt/keyrings/grafana.asc
+    state: present
+
+- name: Install Grafana
+  ansible.builtin.apt:
+    name: grafana
+    state: present
+    update_cache: true
+
+- name: Create Grafana systemd drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/grafana-server.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Pass Grafana settings through an environment file
+  ansible.builtin.template:
+    src: grafana.env.j2
+    dest: /etc/grafana/grafana.env
+    owner: root
+    group: grafana
+    mode: "0640"
+  no_log: true
+  notify: Restart grafana
+
+- name: Load the environment file in the Grafana unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/grafana-server.service.d/override.conf
+    content: |
+      [Service]
+      EnvironmentFile=/etc/grafana/grafana.env
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart grafana
+
+- name: Provision Grafana datasource
+  ansible.builtin.template:
+    src: grafana-datasource.yml.j2
+    dest: /etc/grafana/provisioning/datasources/prometheus.yml
+    owner: root
+    group: grafana
+    mode: "0640"
+  notify: Restart grafana
+
+- name: Provision Grafana dashboard provider
+  ansible.builtin.copy:
+    src: grafana-dashboard-provider.yml
+    dest: /etc/grafana/provisioning/dashboards/gpu-inference.yml
+    owner: root
+    group: grafana
+    mode: "0640"
+  notify: Restart grafana
+
+- name: Create dashboard directory
+  ansible.builtin.file:
+    path: /var/lib/grafana/dashboards
+    state: directory
+    owner: grafana
+    group: grafana
+    mode: "0755"
+
+- name: Install GPU inference dashboard
+  ansible.builtin.copy:
+    src: gpu-inference-dashboard.json
+    dest: /var/lib/grafana/dashboards/gpu-inference.json
+    owner: grafana
+    group: grafana
+    mode: "0644"
+  notify: Restart grafana
+
+- name: Apply service changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start monitoring services
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - gpu-exporter
+    - prometheus
+    - prometheus-node-exporter
+    - grafana-server

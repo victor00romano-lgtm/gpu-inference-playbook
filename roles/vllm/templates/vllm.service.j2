@@ -1,0 +1,25 @@
+[Unit]
+Description=vLLM OpenAI-compatible inference server
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vllm
+Group=vllm
+EnvironmentFile=/etc/vllm/vllm.env
+WorkingDirectory=/var/lib/vllm
+ExecStart=/opt/vllm/venv/bin/vllm serve {{ vllm_model }} --host 127.0.0.1 --port {{ vllm_port }} --served-model-name {{ vllm_served_model_name }} --tensor-parallel-size {{ vllm_tensor_parallel_size }} --gpu-memory-utilization {{ vllm_gpu_memory_utilization }} --max-model-len {{ vllm_max_model_len }}{% for arg in vllm_extra_args %} {{ arg }}{% endfor %}
+
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=1800
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=false
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,51 @@
+---
+- name: Check supported OS
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == "Ubuntu"
+      - ansible_distribution_version in ["22.04", "24.04"]
+    fail_msg: "Only Ubuntu 22.04 and 24.04 are supported."
+
+- name: Install base packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - jq
+      - chrony
+      - pciutils
+      - acl
+      - build-essential
+      - dkms
+      - python3-venv
+      - python3-pip
+      - "linux-headers-{{ ansible_kernel }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Blacklist nouveau
+  ansible.builtin.copy:
+    dest: /etc/modprobe.d/blacklist-nouveau.conf
+    content: |
+      blacklist nouveau
+      options nouveau modeset=0
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Update initramfs
+
+- name: Enable time sync
+  ansible.builtin.systemd:
+    name: chrony
+    enabled: true
+    state: started
+
+- name: Create state directory for playbook markers
+  ansible.builtin.file:
+    path: /var/lib/gpu-playbook
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"

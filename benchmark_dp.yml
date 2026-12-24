@@ -1,0 +1,143 @@
+---
+# Data-parallel benchmark: one single-GPU vLLM replica per GPU (CUDA_VISIBLE_DEVICES),
+# behind a local nginx (least_conn) on the normal vLLM port. Same model, same load
+# levels and same client as benchmark.yml, so the two tables compare directly.
+# Run after site.yml. Leaves vLLM as configured (normal service, configured TP size).
+#   ansible-playbook benchmark_dp.yml
+#   ansible-playbook benchmark_dp.yml -e '{"benchmark_dp_sizes": [1, 2]}'
+# Results are written next to the TP ones (bench-output/<host>/dp<N>-c<M>.json) and
+# results.md is rebuilt with both families.
+- name: Benchmark vLLM data parallelism (one replica per GPU)
+  hosts: gpu_hosts
+  become: true
+  vars:
+    benchmark_dp_sizes: [1, 2, 4]
+    benchmark_dp_base_port: 8100
+    benchmark_input_len: 512
+    benchmark_output_len: 128
+    benchmark_levels:
+      - { concurrency: 1, prompts: 24 }
+      - { concurrency: 8, prompts: 64 }
+      - { concurrency: 32, prompts: 192 }
+    benchmark_remote_dir: /var/lib/vllm/bench
+    benchmark_local_dir: "{{ playbook_dir }}/bench-output/{{ inventory_hostname }}"
+  tasks:
+    - name: Count GPUs
+      ansible.builtin.command: nvidia-smi -L
+      register: bench_gpus
+      changed_when: false
+
+    - name: Look for nginx (used as the local load balancer)
+      ansible.builtin.stat:
+        path: /usr/sbin/nginx
+      register: bench_nginx
+
+    - name: Work out which DP sizes the host can run
+      ansible.builtin.set_fact:
+        bench_gpu_total: "{{ bench_gpus.stdout_lines | length }}"
+        bench_dp_run: "{{ benchmark_dp_sizes | select('le', bench_gpus.stdout_lines | length) | list }}"
+
+    - name: Stop if the benchmark cannot run
+      ansible.builtin.assert:
+        that:
+          - bench_nginx.stat.exists
+          - bench_dp_run | length > 0
+        fail_msg: >-
+          Needs nginx at /usr/sbin/nginx (run site.yml first) and at least one DP size
+          that fits: host has {{ bench_gpu_total }} GPUs, sizes asked {{ benchmark_dp_sizes }}.
+
+    - name: Create result directory
+      ansible.builtin.file:
+        path: "{{ benchmark_remote_dir }}"
+        state: directory
+        owner: vllm
+        group: vllm
+        mode: "0755"
+
+    - name: Run every DP size, then put the normal service back
+      block:
+        - name: Benchmark one DP size
+          ansible.builtin.include_tasks: tasks/benchmark_dp_one.yml
+          loop: "{{ bench_dp_run }}"
+          loop_control:
+            loop_var: bench_dp
+      always:
+        - name: Stop the load balancer
+          ansible.builtin.systemd:
+            name: vllm-dp-lb
+            state: stopped
+          failed_when: false
+
+        - name: Stop the replicas
+          ansible.builtin.systemd:
+            name: "vllm-dp-{{ item }}"
+            state: stopped
+          loop: "{{ range(bench_gpu_total | int) | list }}"
+          failed_when: false
+
+        - name: Remove the replica units
+          ansible.builtin.file:
+            path: "/etc/systemd/system/vllm-dp-{{ item }}.service"
+            state: absent
+          loop: "{{ range(bench_gpu_total | int) | list }}"
+
+        - name: Remove the load balancer unit and config
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/systemd/system/vllm-dp-lb.service
+            - /etc/vllm/dp-lb.conf
+
+        - name: Restore the configured vLLM unit
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/roles/vllm/templates/vllm.service.j2"
+            dest: /etc/systemd/system/vllm.service
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Restart the normal vLLM service
+          ansible.builtin.systemd:
+            name: vllm
+            daemon_reload: true
+            state: restarted
+
+        - name: Wait for vLLM to be healthy again
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ vllm_port }}/health"
+            status_code: 200
+          register: bench_restore
+          until: bench_restore.status == 200
+          retries: 120
+          delay: 15
+          changed_when: false
+
+    - name: List result files
+      ansible.builtin.find:
+        paths: "{{ benchmark_remote_dir }}"
+        patterns: "dp*-c*.json"
+      register: bench_files
+
+    - name: Fetch result files
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ benchmark_local_dir }}/"
+        flat: true
+      loop: "{{ bench_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+
+    - name: Fetch the timeline (start and end of every run)
+      ansible.builtin.fetch:
+        src: /var/lib/vllm/bench/timeline.log
+        dest: "{{ playbook_dir }}/bench-output/{{ inventory_hostname }}/timeline.log"
+        flat: true
+        fail_on_missing: false
+
+    - name: Build the Markdown table
+      ansible.builtin.command: >-
+        python3 {{ playbook_dir }}/scripts/bench_table.py {{ benchmark_local_dir }}
+      delegate_to: localhost
+      become: false
+      changed_when: true
