@@ -191,6 +191,16 @@ Hypotheses, not shown here:
 - DP overtakes TP at higher concurrency. At 32 clients each of four replicas has
   only 8 requests in flight, which does not fill a T4. Nothing above 32 was measured.
 
+Known limitation, not yet isolated: prefix caching was left at the vLLM default, and
+`vllm bench serve` was run without `--seed`, so every run generates the same random
+prompts. The warm-up and the three concurrency levels of one configuration therefore reuse
+prompts, which can produce prefix-cache hits that skip prefill. The caches are per replica,
+so the effect may differ between TP (one cache) and DP (one cache per GPU, requests spread by
+the balancer). The 2% agreement between the two sessions does not test this, because both used
+the same prompts. The unexplained TTFT at concurrency 1 (252 ms at TP=1, 89 ms at DP=1) is
+consistent with it, but no cache hit counter was recorded. The planned re-run uses
+`--no-enable-prefix-caching` and a different seed for the warm-up and each level.
+
 Not measured: other models, other GPUs (L4, A100, H100, NVLink), pipeline
 parallelism, time to first token at p95, output quality in fp16, repeated runs of
 DP and Nsight.

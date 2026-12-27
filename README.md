@@ -40,6 +40,7 @@ Qwen3-4B, fp16, vLLM 0.35.0, one AWS g4dn.12xlarge (4x T4 16 GB, PCIe, no NVLink
 - DP matched TP in the tail (p95 close to p50) but with one run per cell this is a
   hypothesis, not a result. DP overtaking TP at higher concurrency was not measured.
 - The TP numbers reproduced on a second instance within 2% in all nine cells.
+- Not yet isolated: prefix caching was on and the random prompts repeat across runs (same seed), which may favor TP over DP. A re-run with caching off is planned; see the limitations in the results document.
 
 ![Grafana during the DP=4 run](docs/images/grafana-dp4.png)
 
